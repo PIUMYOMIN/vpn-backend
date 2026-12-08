@@ -106,7 +106,7 @@ func main() {
 	// ============================================================
 	authHandler := handlers.NewAuthHandler(pool, jwtSvc, emailSvc, wgSvc)
 	entHandler := handlers.NewEntitlementHandler(pool)
-	rewHandler := handlers.NewRewardHandler(pool, ssvVerifier)
+	rewHandler := handlers.NewRewardHandler(pool, ssvVerifier, cfg.AdMobRewardedAdUnitIDs)
 	userHandler := handlers.NewUserHandler(pool)
 	deviceHandler := handlers.NewDeviceHandler(pool)
 	vpnHandler := handlers.NewVPNHandler(pool, wgSvc, handlers.VPNConfig{

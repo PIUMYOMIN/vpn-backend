@@ -1,4 +1,5 @@
-User → [Connect button] → entitlement မရှိ → Dialog
+User → [Connect button] → entitlement မရှိ → opt-in Dialog ("watch a short ad for 24h?" Watch / No thanks)
+         (an ad is NEVER started by the Connect tap itself)
   │
   ▼
 App → AdMob Rewarded Ad ပြ
@@ -18,10 +19,18 @@ AdMob → Backend (SSV callback, server-to-server)
   ▼
 RewardHandler.SSVCallback:
   1. ECDSA verify (Google public keys, cached 24h)
-  2. transaction_id replay စစ် (UNIQUE constraint)
-  3. ad_config.reward_hours ဖတ် (24)
-  4. custom_data parse → user / install
-  5. INSERT entitlements (expires_at = NOW() + 24h)
+     -> proves "Google sent this", NOT "this is our ad unit"
+  2. ad_unit ∈ ADMOB_REWARDED_AD_UNIT_ID allow-list  (REQUIRED; empty = reject all)
+     -> otherwise any AdMob publisher could aim their own ad unit's SSV URL at us
+  3. timestamp fresh (<= 48h old, <= 10 min in the future; s / ms / µs accepted)
+     -> a captured signed callback cannot be replayed later
+  4. transaction_id replay စစ် (UNIQUE constraint)
+  5. ad_config.reward_hours ဖတ် (24)
+  6. custom_data parse → user / install
+  7. INSERT entitlements (expires_at = stacked on current grant, +24h)
+  Rejected callbacks still answer 200 (Google must not retry) but grant nothing.
+  Logs show tx / ad_unit / owner kind only — never the signature or the owner UUID.
+  SSV_DEV_SKIP=true bypasses 1-3 for local development (never in production).
   │
   ▼
 App → GET /api/entitlement → 200 active

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 
 	"github.com/joho/godotenv"
 )
@@ -24,6 +25,10 @@ type Config struct {
 	WGDNS             string
 	ResendAPIKey      string
 	EmailFrom         string // e.g. "VPN App <noreply@yourdomain.com>"
+
+	// AdMob rewarded ad unit IDs whose server-side-verification callbacks are accepted
+	// (comma separated; the numeric part or the full ca-app-pub-x/y form).
+	AdMobRewardedAdUnitIDs []string
 }
 
 func Load() (*Config, error) {
@@ -49,6 +54,8 @@ func Load() (*Config, error) {
 		WGDNS:             getEnv("WG_DNS", "1.1.1.1"),
 		ResendAPIKey:      os.Getenv("RESEND_API_KEY"),
 		EmailFrom:         getEnv("EMAIL_FROM", "VPN App <noreply@example.com>"),
+
+		AdMobRewardedAdUnitIDs: splitCSV(getEnv("ADMOB_REWARDED_AD_UNIT_ID", "")),
 	}
 
 	if cfg.DatabaseURL == "" {
@@ -61,6 +68,16 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("JWT_SECRET must be at least 32 bytes")
 	}
 	return cfg, nil
+}
+
+func splitCSV(v string) []string {
+	var out []string
+	for _, part := range strings.Split(v, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
 }
 
 func getEnv(key, fallback string) string {

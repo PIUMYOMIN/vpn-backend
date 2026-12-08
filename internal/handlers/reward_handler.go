@@ -5,10 +5,13 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/piumyomin/vpn-backend/internal/services"
 )
 
 // SSVVerifier validates AdMob Server-Side Verification signatures.
@@ -16,13 +19,91 @@ type SSVVerifier interface {
 	Verify(rawQuery string, query url.Values) error
 }
 
+const (
+	// A signed callback is replayable until its transaction_id row is cleaned up
+	// (entitlements cascade-delete with stale installs / deleted users), so old
+	// callbacks are refused. Generous: Google may deliver late or retry.
+	ssvMaxAge = 48 * time.Hour
+	// Tolerated clock skew for callbacks that appear to be from the future.
+	ssvMaxFuture = 10 * time.Minute
+)
+
 type RewardHandler struct {
 	db  *pgxpool.Pool
 	ssv SSVVerifier
+	// allowedAdUnits holds normalised (numeric) AdMob ad unit IDs.
+	allowedAdUnits map[string]struct{}
 }
 
-func NewRewardHandler(db *pgxpool.Pool, ssv SSVVerifier) *RewardHandler {
-	return &RewardHandler{db: db, ssv: ssv}
+// NewRewardHandler: adUnits are the rewarded ad unit IDs of THIS app
+// (ADMOB_REWARDED_AD_UNIT_ID). A valid Google signature proves the callback came
+// from Google, not that it belongs to your ad unit; without this allow-list any
+// AdMob publisher could point their own unit's SSV URL at this server.
+func NewRewardHandler(db *pgxpool.Pool, ssv SSVVerifier, adUnits []string) *RewardHandler {
+	allowed := make(map[string]struct{}, len(adUnits))
+	for _, u := range adUnits {
+		if id := normalizeAdUnit(u); id != "" {
+			allowed[id] = struct{}{}
+		}
+	}
+	if len(allowed) == 0 && !services.SSVDevSkipEnabled() {
+		log.Printf("WARNING: ADMOB_REWARDED_AD_UNIT_ID is not set - every rewarded-ad callback will be REJECTED")
+	}
+	return &RewardHandler{db: db, ssv: ssv, allowedAdUnits: allowed}
+}
+
+// normalizeAdUnit reduces "ca-app-pub-123/456" and "456" to "456" (what AdMob sends as ad_unit).
+func normalizeAdUnit(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.LastIndex(s, "/"); i >= 0 {
+		s = s[i+1:]
+	}
+	return s
+}
+
+// parseSSVTimestamp accepts seconds, milliseconds or microseconds since the epoch
+// (Google's docs describe milliseconds but their sample value has microsecond
+// magnitude, so be tolerant rather than reject real callbacks).
+func parseSSVTimestamp(raw string) (time.Time, bool) {
+	v, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || v <= 0 {
+		return time.Time{}, false
+	}
+	switch {
+	case v >= 1e14: // microseconds
+		return time.UnixMicro(v), true
+	case v >= 1e11: // milliseconds
+		return time.UnixMilli(v), true
+	default: // seconds
+		return time.Unix(v, 0), true
+	}
+}
+
+// callbackRejection returns "" when the (already signature-verified) callback is
+// for one of our ad units and fresh, otherwise a short reason for the log.
+func (h *RewardHandler) callbackRejection(query url.Values, now time.Time) string {
+	if services.SSVDevSkipEnabled() {
+		return "" // local development: no real signed callbacks
+	}
+	if _, ok := h.allowedAdUnits[normalizeAdUnit(query.Get("ad_unit"))]; !ok {
+		return "ad_unit_not_allowed"
+	}
+	ts, ok := parseSSVTimestamp(query.Get("timestamp"))
+	if !ok {
+		return "missing_or_invalid_timestamp"
+	}
+	if age := now.Sub(ts); age > ssvMaxAge || age < -ssvMaxFuture {
+		return "stale_or_future_timestamp"
+	}
+	return ""
+}
+
+// ownerKind is the safe-to-log part of custom_data ("user" / "install" / "none").
+func ownerKind(customData string) string {
+	if i := strings.Index(customData, ":"); i > 0 {
+		return customData[:i]
+	}
+	return "none"
 }
 
 // SSVCallback is AdMob → backend (GET or POST with query params).
@@ -35,10 +116,12 @@ func ssvOK(w http.ResponseWriter) {
 
 func (h *RewardHandler) SSVCallback(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
-	log.Printf("SSV callback query=%s", r.URL.RawQuery)
 
 	transactionID := strings.TrimSpace(query.Get("transaction_id"))
 	customData, _ := url.QueryUnescape(strings.TrimSpace(query.Get("custom_data")))
+
+	// Never log the raw query: it contains the signature (replayable) and the owner's UUID.
+	log.Printf("SSV callback tx=%s ad_unit=%s owner=%s", transactionID, query.Get("ad_unit"), ownerKind(customData))
 
 	// AdMob console "Verify URL" often sends signature/transaction_id
 	// without custom_data. Always 200 so Google marks the URL as valid.
@@ -55,6 +138,14 @@ func (h *RewardHandler) SSVCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Signature is valid => it came from Google. Now make sure it is OUR ad unit
+	// and not a stale/replayed callback. 200 so Google does not keep retrying.
+	if reason := h.callbackRejection(query, time.Now()); reason != "" {
+		log.Printf("SSV rejected (no grant): %s tx=%s ad_unit=%s", reason, transactionID, query.Get("ad_unit"))
+		ssvOK(w)
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
@@ -65,7 +156,7 @@ func (h *RewardHandler) SSVCallback(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err == errInvalidCustomData {
-			log.Printf("SSV invalid custom_data: %q", customData)
+			log.Printf("SSV invalid custom_data (owner=%s) tx=%s", ownerKind(customData), transactionID)
 			ssvOK(w)
 			return
 		}

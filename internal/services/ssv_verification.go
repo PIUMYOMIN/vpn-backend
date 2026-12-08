@@ -53,6 +53,10 @@ func ssvDevSkip() bool {
 	return v == "true" || v == "1"
 }
 
+// SSVDevSkipEnabled reports whether signature (and ad-unit/timestamp) checks are
+// bypassed for local development. Must never be true in production.
+func SSVDevSkipEnabled() bool { return ssvDevSkip() }
+
 // Verify checks the ECDSA signature on an AdMob SSV callback.
 func (v *SSVVerifier) Verify(rawQuery string, query url.Values) error {
 	if ssvDevSkip() {
