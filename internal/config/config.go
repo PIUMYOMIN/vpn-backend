@@ -17,6 +17,7 @@ type Config struct {
 	JWTRefreshTTL     string // e.g. "720h"
 	WGInterface       string // e.g. "wg0"
 	WGNoop            bool
+	WGPruneUnknown    bool // remove wg0 peers that are not active DB peers (startup sync)
 	WGServerPublicKey string
 	WGEndpoint        string
 	WGPort            int
@@ -30,6 +31,7 @@ func Load() (*Config, error) {
 
 	wgPort, _ := strconv.Atoi(getEnv("WG_PORT", "51820"))
 	wgNoop, _ := strconv.ParseBool(getEnv("WG_NOOP", "false"))
+	wgPrune, _ := strconv.ParseBool(getEnv("WG_PRUNE_UNKNOWN", "false"))
 
 	cfg := &Config{
 		Port:              getEnv("PORT", "8080"),
@@ -40,6 +42,7 @@ func Load() (*Config, error) {
 		JWTRefreshTTL:     getEnv("REFRESH_TOKEN_TTL", "720h"),
 		WGInterface:       getEnv("WG_INTERFACE", "wg0"),
 		WGNoop:            wgNoop,
+		WGPruneUnknown:    wgPrune,
 		WGServerPublicKey: os.Getenv("WG_SERVER_PUBLIC_KEY"),
 		WGEndpoint:        os.Getenv("WG_ENDPOINT"),
 		WGPort:            wgPort,

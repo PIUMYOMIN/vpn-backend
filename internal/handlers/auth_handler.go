@@ -27,14 +27,19 @@ const (
 	lockoutDuration   = 15 * time.Minute
 )
 
+type PeerRemover interface {
+	RemovePeer(publicKey string) error
+}
+
 type AuthHandler struct {
 	db       *pgxpool.Pool
 	jwtSvc   *auth.JWTService
 	emailSvc *services.EmailService
+	wg       PeerRemover
 }
 
-func NewAuthHandler(db *pgxpool.Pool, jwtSvc *auth.JWTService, emailSvc *services.EmailService) *AuthHandler {
-	return &AuthHandler{db: db, jwtSvc: jwtSvc, emailSvc: emailSvc}
+func NewAuthHandler(db *pgxpool.Pool, jwtSvc *auth.JWTService, emailSvc *services.EmailService, wg PeerRemover) *AuthHandler {
+	return &AuthHandler{db: db, jwtSvc: jwtSvc, emailSvc: emailSvc, wg: wg}
 }
 
 // ---------------- Register ----------------
@@ -302,8 +307,22 @@ func (h *AuthHandler) DeleteAccount(w http.ResponseWriter, r *http.Request) {
 
 	ok, _ := auth.VerifyPassword(req.Password, hash)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "invalid_password")
+		respondError(w, http.StatusForbidden, "invalid_password")
 		return
+	}
+
+	var peerKeys []string
+	if rows, qerr := h.db.Query(ctx,
+		`SELECT public_key FROM vpn_peers WHERE user_id = $1`, ident.UserID); qerr == nil {
+		for rows.Next() {
+			var k string
+			if rows.Scan(&k) == nil {
+				peerKeys = append(peerKeys, k)
+			}
+		}
+		rows.Close()
+	} else {
+		log.Printf("delete-account: list peers failed: %v", qerr)
 	}
 
 	// User ဖျက် (ON DELETE CASCADE က devices/peers/entitlements/tokens အားလုံး ဖျက်ပေးတယ်)
@@ -315,6 +334,14 @@ func (h *AuthHandler) DeleteAccount(w http.ResponseWriter, r *http.Request) {
 	if tag.RowsAffected() == 0 {
 		respondError(w, http.StatusNotFound, "user_not_found")
 		return
+	}
+
+	if h.wg != nil {
+		for _, k := range peerKeys {
+			if err := h.wg.RemovePeer(k); err != nil {
+				log.Printf("delete-account: RemovePeer failed: %v", err)
+			}
+		}
 	}
 
 	respondJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
@@ -346,45 +373,45 @@ func (h *AuthHandler) ForgotPassword(w http.ResponseWriter, r *http.Request) {
 	err := h.db.QueryRow(ctx, `SELECT id FROM users WHERE LOWER(email) = $1`, email).Scan(&userID)
 
 	if err != nil {
-    // User မ ရှိရင် enumeration ကာကွယ်ဖို့ log ပဲ ထုတ် (response က sent ပဲ)
-    log.Printf("forgot-password: user not found for %q", email)
-  } else {
-    // Generate opaque token (32 bytes)
-    tokenBytes := make([]byte, 32)
-    if _, rerr := rand.Read(tokenBytes); rerr != nil {
-      log.Printf("forgot-password: rand.Read failed: %v", rerr)
-    } else {
-      plain := base64.URLEncoding.EncodeToString(tokenBytes)
-      hash := sha256.Sum256([]byte(plain))
-      tokenHash := hex.EncodeToString(hash[:])
-      expires := time.Now().Add(1 * time.Hour)
+		// User မ ရှိရင် enumeration ကာကွယ်ဖို့ log ပဲ ထုတ် (response က sent ပဲ)
+		log.Printf("forgot-password: user not found for %q", email)
+	} else {
+		// Generate opaque token (32 bytes)
+		tokenBytes := make([]byte, 32)
+		if _, rerr := rand.Read(tokenBytes); rerr != nil {
+			log.Printf("forgot-password: rand.Read failed: %v", rerr)
+		} else {
+			plain := base64.URLEncoding.EncodeToString(tokenBytes)
+			hash := sha256.Sum256([]byte(plain))
+			tokenHash := hex.EncodeToString(hash[:])
+			expires := time.Now().Add(1 * time.Hour)
 
-      // ✅ Error ကို log ထုတ်
-      _, dbErr := h.db.Exec(ctx, `
+			// ✅ Error ကို log ထုတ်
+			_, dbErr := h.db.Exec(ctx, `
         INSERT INTO email_tokens (user_id, token_hash, purpose, expires_at)
         VALUES ($1, $2, 'reset', $3)
       `, userID, tokenHash, expires)
-      if dbErr != nil {
-        log.Printf("forgot-password: INSERT email_tokens failed: %v", dbErr)
-      } else {
-        log.Printf("forgot-password: token created for user=%s", userID)
+			if dbErr != nil {
+				log.Printf("forgot-password: INSERT email_tokens failed: %v", dbErr)
+			} else {
+				log.Printf("forgot-password: token created for user=%s", userID)
 
-        // ✅ Email error ကို log ထုတ်
-        if h.emailSvc != nil {
-          if mailErr := h.emailSvc.SendPasswordReset(email, plain); mailErr != nil {
-            log.Printf("forgot-password: send email failed: %v", mailErr)
-          } else {
-            log.Printf("forgot-password: email sent to %s", email)
-          }
-        }
+				// ✅ Email error ကို log ထုတ်
+				if h.emailSvc != nil {
+					if mailErr := h.emailSvc.SendPasswordReset(email, plain); mailErr != nil {
+						log.Printf("forgot-password: send email failed: %v", mailErr)
+					} else {
+						log.Printf("forgot-password: email sent to %s", email)
+					}
+				}
 
-        // ⚠️ DEV ONLY — plain token ကို log မှာ ပြ (email မ ရရင် သုံးဖို့)
-        if os.Getenv("DEV_LOG_RESET_TOKEN") == "true" {
-          log.Printf("🔑 [DEV] reset token for %s: %s", email, plain)
-        }
-      }
-    }
-  }
+				// ⚠️ DEV ONLY — plain token ကို log မှာ ပြ (email မ ရရင် သုံးဖို့)
+				if os.Getenv("DEV_LOG_RESET_TOKEN") == "true" {
+					log.Printf("🔑 [DEV] reset token for %s: %s", email, plain)
+				}
+			}
+		}
+	}
 
 	respondJSON(w, http.StatusOK, map[string]string{"status": "sent"})
 }

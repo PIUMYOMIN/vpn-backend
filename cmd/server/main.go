@@ -72,6 +72,7 @@ func main() {
 
 	// --- WireGuard (real on Linux, noop on Windows/dev) ---
 	var wgSvc services.WireGuardService
+	wgReal := false
 
 	if cfg.WGNoop {
 		log.Printf("wg: WG_NOOP=true — using NOOP (development mode)")
@@ -88,13 +89,22 @@ func main() {
 			log.Fatalf("wireguard: %v (set WG_ENDPOINT=placeholder to use noop)", err)
 		}
 		wgSvc = realSvc
+		wgReal = true
 	}
 	defer wgSvc.Close()
+
+	if wgReal {
+		syncCtx, syncCancel := context.WithTimeout(ctx, 30*time.Second)
+		if err := jobs.SyncWireGuard(syncCtx, pool, wgSvc, cfg.WGPruneUnknown); err != nil {
+			log.Printf("wg_sync: %v (continuing)", err)
+		}
+		syncCancel()
+	}
 
 	// ============================================================
 	// 6. Handlers
 	// ============================================================
-	authHandler := handlers.NewAuthHandler(pool, jwtSvc, emailSvc)
+	authHandler := handlers.NewAuthHandler(pool, jwtSvc, emailSvc, wgSvc)
 	entHandler := handlers.NewEntitlementHandler(pool)
 	rewHandler := handlers.NewRewardHandler(pool, ssvVerifier)
 	userHandler := handlers.NewUserHandler(pool)

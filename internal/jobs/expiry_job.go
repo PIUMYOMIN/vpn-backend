@@ -16,18 +16,20 @@ type PeerRemover interface {
 }
 
 type ExpiryJob struct {
-	db          *pgxpool.Pool
-	wg          PeerRemover
-	interval    time.Duration
-	gracePeriod time.Duration // ဒီအချိန်အတွင်း re-grant လုပ်ရင် peer ကို မဖြုတ်
+	db                *pgxpool.Pool
+	wg                PeerRemover
+	interval          time.Duration
+	gracePeriod       time.Duration // ဒီအချိန်အတွင်း re-grant လုပ်ရင် peer ကို မဖြုတ်
+	inactiveRetention time.Duration
 }
 
 func NewExpiryJob(db *pgxpool.Pool, wg PeerRemover) *ExpiryJob {
 	return &ExpiryJob{
-		db:          db,
-		wg:          wg,
-		interval:    5 * time.Minute,
-		gracePeriod: 10 * time.Minute, // network flakiness ကာကွယ်ဖို့
+		db:                db,
+		wg:                wg,
+		interval:          5 * time.Minute,
+		gracePeriod:       10 * time.Minute, // network flakiness ကာကွယ်ဖို့
+		inactiveRetention: 1 * time.Hour,
 	}
 }
 
@@ -59,6 +61,9 @@ func (j *ExpiryJob) RunOnce(ctx context.Context) {
 	if err := j.expirePeers(runCtx); err != nil {
 		log.Printf("expiry_job: expirePeers: %v", err)
 	}
+	if err := j.purgeInactivePeers(runCtx); err != nil {
+		log.Printf("expiry_job: purgeInactivePeers: %v", err)
+	}
 	if err := j.cleanupRefreshTokens(runCtx); err != nil {
 		log.Printf("expiry_job: cleanupRefreshTokens: %v", err)
 	}
@@ -75,7 +80,7 @@ func (j *ExpiryJob) RunOnce(ctx context.Context) {
 // ------------------------------------------------------------------
 
 // expiredPeerRow represents an active peer whose owner has no entitlement
-// that expires after NOW() + gracePeriod.
+// that is still valid within the grace period.
 type expiredPeerRow struct {
 	ID        string
 	PublicKey string
@@ -95,7 +100,7 @@ func (j *ExpiryJob) expirePeers(ctx context.Context) error {
     WHERE p.is_active = TRUE
       AND NOT EXISTS (
           SELECT 1 FROM entitlements e
-          WHERE e.expires_at > NOW() + $1::interval
+          WHERE e.expires_at > NOW() - $1::interval
             AND (
                 (p.user_id    IS NOT NULL AND e.user_id    = p.user_id) OR
                 (p.install_id IS NOT NULL AND e.install_id = p.install_id)
@@ -150,6 +155,55 @@ func (j *ExpiryJob) expirePeers(ctx context.Context) error {
 	}
 
 	log.Printf("expiry_job: revoked %d/%d peers", revoked, len(peers))
+	return nil
+}
+
+// purgeInactivePeers deletes inactive peer rows after a retention period.
+// This frees the allowed IP and removes the stored client private key.
+func (j *ExpiryJob) purgeInactivePeers(ctx context.Context) error {
+	rows, err := j.db.Query(ctx, `
+		SELECT id, public_key
+		FROM vpn_peers
+		WHERE is_active = FALSE
+		  AND updated_at < NOW() - make_interval(secs => $1)
+		LIMIT 500
+	`, j.inactiveRetention.Seconds())
+	if err != nil {
+		return fmt.Errorf("query inactive peers: %w", err)
+	}
+	defer rows.Close()
+
+	type row struct{ id, pub string }
+	var stale []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.id, &r.pub); err != nil {
+			return fmt.Errorf("scan: %w", err)
+		}
+		stale = append(stale, r)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("rows err: %w", err)
+	}
+	rows.Close()
+
+	deleted := 0
+	for _, r := range stale {
+		if err := j.wg.RemovePeer(r.pub); err != nil {
+			log.Printf("expiry_job: purge RemovePeer(%s) failed: %v", r.id, err)
+			continue
+		}
+		tag, err := j.db.Exec(ctx,
+			`DELETE FROM vpn_peers WHERE id = $1 AND is_active = FALSE`, r.id)
+		if err != nil {
+			log.Printf("expiry_job: purge delete %s failed: %v", r.id, err)
+			continue
+		}
+		deleted += int(tag.RowsAffected())
+	}
+	if deleted > 0 {
+		log.Printf("expiry_job: purged %d inactive peer(s)", deleted)
+	}
 	return nil
 }
 

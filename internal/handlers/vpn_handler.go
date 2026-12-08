@@ -107,7 +107,7 @@ DNS = %s
 PublicKey = %s
 PresharedKey = %s
 Endpoint = %s:%d
-AllowedIPs = 0.0.0.0/0
+AllowedIPs = 0.0.0.0/0, ::/0
 PersistentKeepalive = 25
 `,
 		peer.ClientPrivateKey,
@@ -126,15 +126,17 @@ PersistentKeepalive = 25
 	})
 }
 
-// getOrCreatePeer returns an active peer or creates one if needed.
-func (h *VPNHandler) getOrCreatePeer(ctx context.Context, ident auth.Identity) (*peerRow, error) {
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func (h *VPNHandler) findActivePeer(ctx context.Context, q rowQuerier, ident auth.Identity) (*peerRow, error) {
 	var (
 		peer peerRow
 		err  error
 	)
-	// Existing active peer?
 	if ident.IsUser() {
-		err = h.db.QueryRow(ctx, `
+		err = q.QueryRow(ctx, `
       SELECT id, public_key, COALESCE(preshared_key, ''), allowed_ip,
              COALESCE(client_private_key, '')
       FROM vpn_peers
@@ -142,7 +144,7 @@ func (h *VPNHandler) getOrCreatePeer(ctx context.Context, ident auth.Identity) (
       ORDER BY created_at ASC LIMIT 1
     `, ident.UserID).Scan(&peer.ID, &peer.PublicKey, &peer.PresharedKey, &peer.AllowedIP, &peer.ClientPrivateKey)
 	} else {
-		err = h.db.QueryRow(ctx, `
+		err = q.QueryRow(ctx, `
       SELECT p.id, p.public_key, COALESCE(p.preshared_key, ''), p.allowed_ip,
              COALESCE(p.client_private_key, '')
       FROM vpn_peers p
@@ -151,12 +153,24 @@ func (h *VPNHandler) getOrCreatePeer(ctx context.Context, ident auth.Identity) (
       ORDER BY p.created_at ASC LIMIT 1
     `, ident.InstallID).Scan(&peer.ID, &peer.PublicKey, &peer.PresharedKey, &peer.AllowedIP, &peer.ClientPrivateKey)
 	}
-
-	if err == nil && peer.ClientPrivateKey != "" {
-		return &peer, nil
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
 	}
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	if err != nil {
 		return nil, err
+	}
+	if peer.ClientPrivateKey == "" {
+		return nil, nil
+	}
+	return &peer, nil
+}
+
+// getOrCreatePeer returns an active peer or creates one if needed.
+func (h *VPNHandler) getOrCreatePeer(ctx context.Context, ident auth.Identity) (*peerRow, error) {
+	if p, err := h.findActivePeer(ctx, h.db, ident); err != nil {
+		return nil, err
+	} else if p != nil {
+		return p, nil
 	}
 
 	// Enforce device/peer limit (oldest get removed)
@@ -173,7 +187,23 @@ func (h *VPNHandler) getOrCreatePeer(ctx context.Context, ident auth.Identity) (
 	if err != nil {
 		return nil, err
 	}
-	nextIP, err := h.nextAvailableIP(ctx)
+
+	tx, err := h.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('vpn_peers:ip_alloc'))`); err != nil {
+		return nil, err
+	}
+	if p, err := h.findActivePeer(ctx, tx, ident); err != nil {
+		return nil, err
+	} else if p != nil {
+		return p, nil
+	}
+
+	nextIP, err := h.nextAvailableIP(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
@@ -184,7 +214,7 @@ func (h *VPNHandler) getOrCreatePeer(ctx context.Context, ident auth.Identity) (
 	}
 
 	// Persist
-	peer = peerRow{
+	peer := peerRow{
 		PublicKey:        pub,
 		PresharedKey:     psk,
 		AllowedIP:        nextIP,
@@ -192,19 +222,22 @@ func (h *VPNHandler) getOrCreatePeer(ctx context.Context, ident auth.Identity) (
 	}
 
 	if ident.IsUser() {
-		err = h.db.QueryRow(ctx, `
+		err = tx.QueryRow(ctx, `
       INSERT INTO vpn_peers
         (user_id, public_key, preshared_key, allowed_ip, client_private_key)
       VALUES ($1, $2, $3, $4, $5) RETURNING id
     `, ident.UserID, pub, psk, nextIP, priv).Scan(&peer.ID)
 	} else {
-		err = h.db.QueryRow(ctx, `
+		err = tx.QueryRow(ctx, `
       INSERT INTO vpn_peers
         (install_id, public_key, preshared_key, allowed_ip, client_private_key)
       SELECT a.id, $2, $3, $4, $5
       FROM anonymous_installs a WHERE a.install_id = $1
       RETURNING id
     `, ident.InstallID, pub, psk, nextIP, priv).Scan(&peer.ID)
+	}
+	if err == nil {
+		err = tx.Commit(ctx)
 	}
 	if err != nil {
 		// rollback WG change
@@ -262,8 +295,8 @@ func (h *VPNHandler) enforcePeerLimit(ctx context.Context, ident auth.Identity) 
 }
 
 // nextAvailableIP scans existing allowed_ip and returns next free 10.0.0.X.
-func (h *VPNHandler) nextAvailableIP(ctx context.Context) (string, error) {
-	rows, err := h.db.Query(ctx, `SELECT allowed_ip FROM vpn_peers`)
+func (h *VPNHandler) nextAvailableIP(ctx context.Context, tx pgx.Tx) (string, error) {
+	rows, err := tx.Query(ctx, `SELECT allowed_ip FROM vpn_peers`)
 	if err != nil {
 		return "", err
 	}
