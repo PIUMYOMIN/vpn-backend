@@ -105,7 +105,7 @@ func main() {
 	// 6. Handlers
 	// ============================================================
 	authHandler := handlers.NewAuthHandler(pool, jwtSvc, emailSvc, wgSvc)
-	entHandler := handlers.NewEntitlementHandler(pool)
+	entHandler := handlers.NewEntitlementHandler(pool, cfg.FallbackCooldown)
 	rewHandler := handlers.NewRewardHandler(pool, ssvVerifier, cfg.AdMobRewardedAdUnitIDs)
 	userHandler := handlers.NewUserHandler(pool)
 	deviceHandler := handlers.NewDeviceHandler(pool)
@@ -121,12 +121,12 @@ func main() {
 	// ============================================================
 	// 7. Rate limiters (per-IP, in-memory)
 	// ============================================================
-	loginLimiter := auth.NewRateLimiter(5, 1*time.Minute)    // 5 / min / IP
-	registerLimiter := auth.NewRateLimiter(3, 1*time.Hour)   // 3 / hour / IP
-	forgotLimiter := auth.NewRateLimiter(3, 1*time.Hour)     // 3 / hour / IP
-	resetLimiter := auth.NewRateLimiter(5, 1*time.Hour)      // 5 / hour / IP
-	refreshLimiter := auth.NewRateLimiter(10, 1*time.Minute) // 10 / min / IP
-	fallbackLimiter := auth.NewRateLimiter(10, 1*time.Hour)  // 10 / hour / IP
+	loginLimiter := auth.NewRateLimiter(5, 1*time.Minute)              // 5 / min / IP
+	registerLimiter := auth.NewRateLimiter(3, 1*time.Hour)             // 3 / hour / IP
+	forgotLimiter := auth.NewRateLimiter(3, 1*time.Hour)               // 3 / hour / IP
+	resetLimiter := auth.NewRateLimiter(5, 1*time.Hour)                // 5 / hour / IP
+	refreshLimiter := auth.NewRateLimiter(10, 1*time.Minute)           // 10 / min / IP
+	fallbackLimiter := auth.NewRateLimiter(10, cfg.FallbackRateWindow) // 10 / hour / IP by default; configurable for testing
 
 	// ============================================================
 	// 8. Routes

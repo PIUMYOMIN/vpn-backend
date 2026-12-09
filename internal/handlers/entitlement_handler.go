@@ -15,11 +15,12 @@ import (
 )
 
 type EntitlementHandler struct {
-	db *pgxpool.Pool
+	db               *pgxpool.Pool
+	fallbackCooldown time.Duration
 }
 
-func NewEntitlementHandler(db *pgxpool.Pool) *EntitlementHandler {
-	return &EntitlementHandler{db: db}
+func NewEntitlementHandler(db *pgxpool.Pool, fallbackCooldown time.Duration) *EntitlementHandler {
+	return &EntitlementHandler{db: db, fallbackCooldown: fallbackCooldown}
 }
 
 type entitlementResponse struct {
@@ -93,7 +94,6 @@ func (h *EntitlementHandler) TryFallback(w http.ResponseWriter, r *http.Request)
 
 	const (
 		fallbackPercent = int64(1)
-		cooldownHours   = 24
 		fallbackHours   = 1
 	)
 
@@ -134,7 +134,7 @@ func (h *EntitlementHandler) TryFallback(w http.ResponseWriter, r *http.Request)
         `, ident.InstallID).Scan(&attemptedAt)
 	}
 
-	if lastAttemptErr == nil && attemptedAt.Add(cooldownHours*time.Hour).After(time.Now()) {
+	if lastAttemptErr == nil && attemptedAt.Add(h.fallbackCooldown).After(time.Now()) {
 		respondJSON(w, http.StatusTooManyRequests, map[string]interface{}{
 			"active": false,
 			"error":  "fallback_cooldown",

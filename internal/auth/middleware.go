@@ -202,6 +202,7 @@ func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ip := clientIP(r)
 		if !rl.Allow(ip) {
+			log.Printf("rate_limit: rejected method=%s path=%s client_ip=%s limit=%d window=%s", r.Method, r.URL.Path, ip, rl.limit, rl.window)
 			writeJSONError(w, http.StatusTooManyRequests, "rate_limited")
 			return
 		}

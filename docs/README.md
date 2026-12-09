@@ -230,6 +230,8 @@ WG_SERVER_PUBLIC_KEY=<output of: sudo wg show wg0 public-key>
 WG_ENDPOINT=vpn.yourdomain.com
 WG_PORT=51820
 WG_DNS=1.1.1.1
+FALLBACK_RATE_WINDOW=1h
+FALLBACK_COOLDOWN=24h
 
 # ===== Email (Resend) =====
 RESEND_API_KEY=re_xxxxxxxxxxxx
@@ -728,7 +730,12 @@ Limits are in-memory and applied per client IP.
 |---|---|
 | `POST /auth/login` | 5 / min / IP |
 | `POST /auth/register` | 3 / hour / IP |
+| `POST /auth/forgot-password` | 3 / hour / IP |
+| `POST /auth/reset-password` | 5 / hour / IP |
 | `POST /auth/refresh` | 10 / min / IP |
+| `POST /api/entitlement/fallback` | 10 / `FALLBACK_RATE_WINDOW` / IP (default: 1 hour) |
+
+For testing, set `FALLBACK_RATE_WINDOW=2m` to allow 10 fallback requests per IP every 2 minutes and `FALLBACK_COOLDOWN=2m` to shorten the per-install/account cooldown. Defaults are 1 hour and 24 hours, respectively; restore these values (or omit the settings) outside testing. Each fallback attempt is subject to a 1% grant chance and starts the account cooldown even when no entitlement is granted.
 
 ### Privacy
 
