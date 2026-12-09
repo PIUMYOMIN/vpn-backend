@@ -357,6 +357,110 @@ Production:  https://api.yourdomain.com
 | `GET` | `/admin/peers` | Not implemented |
 | `PATCH` | `/admin/ad-config` | Not implemented |
 
+### Planned Server Management API (Not Implemented)
+
+The following endpoints are a proposed backend API for server discovery and VPN
+session control. They are planning-only and are not currently registered routes.
+
+#### Proposed Multi-Region Architecture
+
+This is a future target architecture, not the current deployment. The Go backend
+and PostgreSQL form the control plane; the server registry tracks regional VPN
+servers. Each regional VPS runs its own WireGuard service, and VPN client traffic
+exits to the internet from the selected region.
+
+```text
+                    ANDROID APP
+                         |
+                         v
+                GO BACKEND (USA)
+                         |
+                    PostgreSQL
+                         |
+                  SERVER REGISTRY
+                         |
+          +--------------+--------------+
+          |              |              |
+          v              v              v
+       USA VPS         SG VPS        JAPAN VPS
+          |              |              |
+       WireGuard      WireGuard      WireGuard
+          |              |              |
+          v              v              v
+       Internet       Internet       Internet
+```
+
+The backend API is for discovery and session/configuration control; the VPN tunnel
+data plane should connect the app to the selected regional WireGuard server rather
+than proxying tunnel traffic through the backend.
+
+#### Local Server Registry Test
+
+The `vpn_servers` table is introduced by migration `000012_vpn_servers`. This
+stores server identity/code, location, network and WireGuard details, capacity,
+operational status, premium visibility, and health-monitoring data. The migration
+also adds a nullable `vpn_peers.server_id` association for existing-peer
+compatibility, and contains a commented USA VPS seed template; replace every
+placeholder and review reachability before running a seed. Applying it does not
+register API routes or change the current `/api/vpn/config` behavior. Existing peers
+remain unassigned until a later backfill or new connect flow sets their server ID.
+
+After applying migrations, add the current local WireGuard server with its client-
+reachable LAN address and server public key. Replace the example endpoint and key
+with the values configured for this host (`WG_ENDPOINT`, `WG_PORT`, and
+`WG_SERVER_PUBLIC_KEY`):
+
+```sql
+INSERT INTO vpn_servers
+    (name, server_code, country, country_code, city, hostname, public_ip,
+     wg_endpoint, wg_port, wg_public_key, wg_interface, max_connections,
+     status, is_active, is_premium)
+VALUES
+    ('Local test server', 'LOCAL-01', 'Local test', 'ZZ', 'Local',
+     '192.168.100.183', '192.168.100.183'::inet,
+     '192.168.100.183:51820', 51820, '<server-public-key>', 'wg0', 100,
+     'offline', TRUE, FALSE)
+ON CONFLICT (server_code) DO UPDATE SET
+    hostname = EXCLUDED.hostname,
+    public_ip = EXCLUDED.public_ip,
+    wg_endpoint = EXCLUDED.wg_endpoint,
+    wg_port = EXCLUDED.wg_port,
+    wg_public_key = EXCLUDED.wg_public_key,
+    status = EXCLUDED.status,
+    is_active = TRUE;
+```
+
+The endpoint must be reachable by the test client over WireGuard UDP; the backend
+HTTPS/Tailscale Funnel URL is not a WireGuard endpoint. For a client on another
+network, use a publicly reachable VPN address and configure UDP forwarding/firewall
+rules. Keep the row `offline` until the WireGuard endpoint has been verified; then
+set `status = 'online'` for server discovery. `current_connections` must be updated
+atomically by future connect/disconnect code and periodically reconciled against
+active peers. This row can later be disabled with:
+
+```sql
+UPDATE vpn_servers SET is_active = FALSE WHERE server_code = 'LOCAL-01';
+```
+
+| Method | Path | Proposed responsibility |
+|---|---|---|
+| `GET` | `/api/v1/servers` | Return the client-visible VPN server list and basic metadata for server selection. |
+| `GET` | `/api/v1/servers/{id}` | Return details for one server. |
+| `GET` | `/api/v1/servers/{id}/health` | Return the latest health/availability status for one server. |
+| `POST` | `/api/v1/vpn/connect` | Request VPN configuration/session setup for a selected server. |
+| `POST` | `/api/v1/vpn/disconnect` | Revoke or remove the caller's active VPN session/peer. |
+| `GET` | `/api/v1/network/ip-location` | Return approximate public-IP location data for server selection or display. |
+
+Before implementation, define the server registry and stable server IDs, list/detail
+response fields, health-check source and freshness, connect/disconnect request and
+response schemas, and how active sessions map to existing `vpn_peers`. These
+endpoints should use the existing guest/user identity model; connect must enforce
+active entitlement, and disconnect must only affect the caller's own peer. Decide
+which routes require authentication and how IP geolocation is provided, cached, and
+disclosed to users. Use `404` for unknown server IDs, `503` for unavailable server
+capacity/service, and appropriate client errors for invalid requests. Keep the
+existing `/api/vpn/config` contract until the new API is implemented and migrated.
+
 ### Examples
 
 #### Register
