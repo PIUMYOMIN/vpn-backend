@@ -138,6 +138,10 @@ func (h *RewardHandler) SSVCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if services.SSVDevSkipEnabled() {
+		log.Printf("WARNING: SSV_DEV_SKIP active - accepting UNVERIFIED callback tx=%s", transactionID)
+	}
+
 	// Signature is valid => it came from Google. Now make sure it is OUR ad unit
 	// and not a stale/replayed callback. 200 so Google does not keep retrying.
 	if reason := h.callbackRejection(query, time.Now()); reason != "" {

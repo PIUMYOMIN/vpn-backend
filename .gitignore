@@ -15,3 +15,6 @@
 # Build
 /bin/
 /dist/
+
+# Compiled server binary (build it on the server: go build -o vpn-server ./cmd/server)
+/vpn-server

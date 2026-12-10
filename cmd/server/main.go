@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"net"
 	"net/http"
 	"os/signal"
 	"runtime"
@@ -25,6 +26,16 @@ func main() {
 	cfg, err := config.Load()
 	if err != nil {
 		log.Fatalf("config: %v", err)
+	}
+	// Who may tell us the real client IP through X-Forwarded-For (default: loopback only).
+	if err := auth.SetTrustedProxies(cfg.TrustedProxies); err != nil {
+		log.Fatalf("TRUSTED_PROXIES: %v", err)
+	}
+	if cfg.IsDev() {
+		log.Printf("WARNING: APP_ENV=%s - development mode, do not expose this server to the internet", cfg.Env)
+		if services.SSVDevSkipEnabled() {
+			log.Printf("WARNING: SSV_DEV_SKIP is ON - AdMob signature/ad-unit/timestamp checks are DISABLED")
+		}
 	}
 
 	// ============================================================
@@ -191,7 +202,7 @@ func main() {
 	// 10. HTTP server
 	// ============================================================
 	srv := &http.Server{
-		Addr:              ":" + cfg.Port,
+		Addr:              net.JoinHostPort(cfg.Host, cfg.Port),
 		Handler:           root,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
@@ -200,7 +211,7 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("server listening on :%s", cfg.Port)
+		log.Printf("server listening on %s (env=%s)", srv.Addr, cfg.Env)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("listen: %v", err)
 		}

@@ -11,6 +11,16 @@ import (
 )
 
 type Config struct {
+	// Env is APP_ENV ("production" by default). Dev-only shortcuts such as SSV_DEV_SKIP
+	// are refused unless it is "dev".
+	Env string
+	// Host is the interface to listen on (HOST). Empty = all interfaces. Use 127.0.0.1
+	// when everything reaches the server through a local proxy such as Tailscale Funnel.
+	Host string
+	// TrustedProxies (TRUSTED_PROXIES, comma separated IPs/CIDRs) may set X-Forwarded-For.
+	// Empty = loopback only.
+	TrustedProxies []string
+
 	Port               string
 	AppURL             string
 	DatabaseURL        string
@@ -56,6 +66,9 @@ func Load() (*Config, error) {
 	}
 
 	cfg := &Config{
+		Env:                strings.ToLower(strings.TrimSpace(getEnv("APP_ENV", "production"))),
+		Host:               strings.TrimSpace(os.Getenv("HOST")),
+		TrustedProxies:     splitCSV(os.Getenv("TRUSTED_PROXIES")),
 		Port:               getEnv("PORT", "8080"),
 		AppURL:             getEnv("APP_URL", "http://localhost:8080"),
 		DatabaseURL:        os.Getenv("DATABASE_URL"),
@@ -86,7 +99,31 @@ func Load() (*Config, error) {
 	if len(cfg.JWTSecret) < 32 {
 		return nil, fmt.Errorf("JWT_SECRET must be at least 32 bytes")
 	}
+	// Fail closed: SSV_DEV_SKIP turns off the AdMob signature, ad-unit and timestamp checks,
+	// so anyone who can reach /api/reward/ssv could mint free VPN time. It exists only for a
+	// development machine that is NOT reachable from the internet.
+	if ssvDevSkipRequested() && !cfg.IsDev() {
+		return nil, fmt.Errorf("SSV_DEV_SKIP is set but APP_ENV is %q: refusing to start. "+
+			"It disables AdMob verification and must never run on a reachable server; "+
+			"unset it (use scripts/dev-grant.sh to give a test phone VPN time)", cfg.Env)
+	}
 	return cfg, nil
+}
+
+// IsDev reports whether APP_ENV marks a development machine.
+func (c *Config) IsDev() bool {
+	return c.Env == "dev" || c.Env == "development" || c.Env == "local"
+}
+
+// ssvDevSkipRequested mirrors services.ssvDevSkip (both spellings).
+func ssvDevSkipRequested() bool {
+	for _, k := range []string{"SSV_DEV_SKIP", "SSV_DEV_Skip"} {
+		v := strings.ToLower(strings.TrimSpace(os.Getenv(k)))
+		if v == "true" || v == "1" {
+			return true
+		}
+	}
+	return false
 }
 
 func splitCSV(v string) []string {

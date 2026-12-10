@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -210,16 +211,107 @@ func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 	})
 }
 
-func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if idx := strings.IndexByte(xff, ','); idx > 0 {
-			return strings.TrimSpace(xff[:idx])
-		}
-		return strings.TrimSpace(xff)
+// ------------------------------------------------------------------
+// Client IP (used by the rate limiters and the request log)
+// ------------------------------------------------------------------
+
+// trustedProxyNets are the peers allowed to tell us the real client address through
+// X-Forwarded-For. Default: loopback only (Tailscale Funnel / a local reverse proxy
+// connect from 127.0.0.1). Anything else connecting directly is NOT believed, otherwise
+// any caller could pick its own "IP" per request and walk around every per-IP limit.
+var (
+	trustedMu   sync.RWMutex
+	trustedNets = mustParseCIDRs("127.0.0.0/8", "::1/128")
+)
+
+func mustParseCIDRs(cidrs ...string) []*net.IPNet {
+	nets, err := parseTrustedProxies(cidrs)
+	if err != nil {
+		panic(err)
 	}
+	return nets
+}
+
+// parseTrustedProxies accepts CIDRs ("10.0.0.0/8") or single IPs ("192.0.2.7").
+func parseTrustedProxies(entries []string) ([]*net.IPNet, error) {
+	var nets []*net.IPNet
+	for _, e := range entries {
+		e = strings.TrimSpace(e)
+		if e == "" {
+			continue
+		}
+		if !strings.Contains(e, "/") {
+			ip := net.ParseIP(e)
+			if ip == nil {
+				return nil, fmt.Errorf("trusted proxy %q is not an IP or CIDR", e)
+			}
+			if ip.To4() != nil {
+				e += "/32"
+			} else {
+				e += "/128"
+			}
+		}
+		_, n, err := net.ParseCIDR(e)
+		if err != nil {
+			return nil, fmt.Errorf("trusted proxy %q: %w", e, err)
+		}
+		nets = append(nets, n)
+	}
+	return nets, nil
+}
+
+// SetTrustedProxies replaces the trusted-proxy list (TRUSTED_PROXIES). An empty list
+// keeps the loopback default.
+func SetTrustedProxies(entries []string) error {
+	nets, err := parseTrustedProxies(entries)
+	if err != nil {
+		return err
+	}
+	if len(nets) == 0 {
+		nets = mustParseCIDRs("127.0.0.0/8", "::1/128")
+	}
+	trustedMu.Lock()
+	trustedNets = nets
+	trustedMu.Unlock()
+	return nil
+}
+
+func isTrustedProxy(ip net.IP) bool {
+	trustedMu.RLock()
+	defer trustedMu.RUnlock()
+	for _, n := range trustedNets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// clientIP returns the address to rate-limit / log.
+//
+//   - Direct connection from a non-trusted peer: its own address. X-Forwarded-For is
+//     ignored, it is entirely caller-controlled.
+//   - Connection from a trusted proxy: proxies APPEND the address they saw to
+//     X-Forwarded-For, so everything on the left may be forged by the caller and only
+//     the right-most entries are trustworthy. Walk from the right and return the first
+//     address that is not itself a trusted proxy.
+//   - Trusted proxy that sent no usable header: the proxy's own address. All such
+//     callers then share one bucket, which is strict, but cannot be bypassed.
+func clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		host = r.RemoteAddr
+	}
+	remote := net.ParseIP(host)
+	if remote == nil || !isTrustedProxy(remote) {
+		return host
+	}
+
+	parts := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		if ip := net.ParseIP(strings.TrimSpace(parts[i])); ip != nil && !isTrustedProxy(ip) {
+			return ip.String()
+		}
 	}
 	return host
 }
@@ -241,12 +333,13 @@ func RequestLogger(next http.Handler) http.Handler {
 			owner = "anon"
 		}
 
-		log.Printf("[HTTP] %s %s | %s | %d | %s",
+		log.Printf("[HTTP] %s %s | %s | %d | %s | ip=%s",
 			r.Method,
 			r.URL.Path,
 			owner,
 			rw.status,
 			time.Since(start).Round(time.Millisecond),
+			clientIP(r),
 		)
 	})
 }
