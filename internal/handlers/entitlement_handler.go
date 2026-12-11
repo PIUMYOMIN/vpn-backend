@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"math"
 	"math/big"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -14,13 +16,21 @@ import (
 	"github.com/piumyomin/vpn-backend/internal/auth"
 )
 
-type EntitlementHandler struct {
-	db               *pgxpool.Pool
-	fallbackCooldown time.Duration
+// FallbackSettings controls the free "guest session" that TryFallback hands out when the
+// client could not get an ad.
+type FallbackSettings struct {
+	Cooldown time.Duration // minimum time between two attempts of the same install/account
+	Percent  int           // 0-100: chance an attempt is granted (100 = always)
+	Duration time.Duration // length of the granted session
 }
 
-func NewEntitlementHandler(db *pgxpool.Pool, fallbackCooldown time.Duration) *EntitlementHandler {
-	return &EntitlementHandler{db: db, fallbackCooldown: fallbackCooldown}
+type EntitlementHandler struct {
+	db       *pgxpool.Pool
+	fallback FallbackSettings
+}
+
+func NewEntitlementHandler(db *pgxpool.Pool, fallback FallbackSettings) *EntitlementHandler {
+	return &EntitlementHandler{db: db, fallback: fallback}
 }
 
 type entitlementResponse struct {
@@ -80,8 +90,14 @@ func (h *EntitlementHandler) Get(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// TryFallback grants a short, rare free entitlement after a client reports no AdMob ad.
-// The client only requests the chance; the server enforces owner identity, cooldown, probability, and duration.
+// TryFallback grants a short free "guest session" after a client reports that no AdMob ad is
+// available. The client only asks; the server enforces owner identity, cooldown, probability and
+// duration, so a modified app cannot choose any of them.
+//
+//   - Owner already has active time: nothing is granted and no attempt is consumed.
+//   - Attempt too soon after the previous one: 429 with retry_after_seconds (+ Retry-After).
+//   - Otherwise a session of FallbackSettings.Duration is granted with FallbackSettings.Percent
+//     probability, and the attempt is recorded (starting the cooldown).
 func (h *EntitlementHandler) TryFallback(w http.ResponseWriter, r *http.Request) {
 	ident := auth.GetIdentity(r)
 	if !ident.HasIdentity() {
@@ -92,10 +108,12 @@ func (h *EntitlementHandler) TryFallback(w http.ResponseWriter, r *http.Request)
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 
-	const (
-		fallbackPercent = int64(1)
-		fallbackHours   = 1
-	)
+	fallbackPercent := int64(h.fallback.Percent)
+	// duration_hours is informational (expires_at is what counts), so round a partial hour up.
+	fallbackHours := int(math.Ceil(h.fallback.Duration.Hours()))
+	if fallbackHours < 1 {
+		fallbackHours = 1
+	}
 
 	tx, err := h.db.Begin(ctx)
 	if err != nil {
@@ -117,6 +135,19 @@ func (h *EntitlementHandler) TryFallback(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// Someone who already has active time must not burn (or farm) a guest session.
+	if activeUntil, err := h.activeUntil(ctx, tx, ident); err != nil {
+		respondError(w, http.StatusInternalServerError, "db_error")
+		return
+	} else if activeUntil != nil {
+		respondJSON(w, http.StatusOK, entitlementResponse{
+			Active:           true,
+			ExpiresAt:        activeUntil,
+			RemainingSeconds: int(time.Until(*activeUntil).Seconds()),
+		})
+		return
+	}
+
 	var attemptedAt time.Time
 	var lastAttemptErr error
 	if ident.IsUser() {
@@ -134,10 +165,16 @@ func (h *EntitlementHandler) TryFallback(w http.ResponseWriter, r *http.Request)
         `, ident.InstallID).Scan(&attemptedAt)
 	}
 
-	if lastAttemptErr == nil && attemptedAt.Add(h.fallbackCooldown).After(time.Now()) {
+	if lastAttemptErr == nil && attemptedAt.Add(h.fallback.Cooldown).After(time.Now()) {
+		retryAfter := int(math.Ceil(time.Until(attemptedAt.Add(h.fallback.Cooldown)).Seconds()))
+		if retryAfter < 1 {
+			retryAfter = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 		respondJSON(w, http.StatusTooManyRequests, map[string]interface{}{
-			"active": false,
-			"error":  "fallback_cooldown",
+			"active":              false,
+			"error":               "fallback_cooldown",
+			"retry_after_seconds": retryAfter,
 		})
 		return
 	}
@@ -156,7 +193,7 @@ func (h *EntitlementHandler) TryFallback(w http.ResponseWriter, r *http.Request)
 
 	var expiresAt *time.Time
 	if granted {
-		expires := time.Now().Add(fallbackHours * time.Hour)
+		expires := time.Now().Add(h.fallback.Duration)
 		expiresAt = &expires
 
 		if ident.IsUser() {
@@ -214,4 +251,26 @@ func (h *EntitlementHandler) TryFallback(w http.ResponseWriter, r *http.Request)
 		RemainingSeconds: int(time.Until(*expiresAt).Seconds()),
 		GrantedBy:        "fallback_free",
 	})
+}
+
+// activeUntil returns the latest expiry among the owner's still-valid entitlements, or nil.
+func (h *EntitlementHandler) activeUntil(ctx context.Context, tx pgx.Tx, ident auth.Identity) (*time.Time, error) {
+	var until *time.Time
+	var err error
+	if ident.IsUser() {
+		err = tx.QueryRow(ctx, `
+          SELECT MAX(expires_at) FROM entitlements
+          WHERE user_id = $1 AND expires_at > NOW()
+        `, ident.UserID).Scan(&until)
+	} else {
+		err = tx.QueryRow(ctx, `
+          SELECT MAX(e.expires_at) FROM entitlements e
+          JOIN anonymous_installs a ON a.id = e.install_id
+          WHERE a.install_id = $1 AND e.expires_at > NOW()
+        `, ident.InstallID).Scan(&until)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return until, nil
 }

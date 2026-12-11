@@ -116,7 +116,11 @@ func main() {
 	// 6. Handlers
 	// ============================================================
 	authHandler := handlers.NewAuthHandler(pool, jwtSvc, emailSvc, wgSvc)
-	entHandler := handlers.NewEntitlementHandler(pool, cfg.FallbackCooldown)
+	entHandler := handlers.NewEntitlementHandler(pool, handlers.FallbackSettings{
+		Cooldown: cfg.FallbackCooldown,
+		Percent:  cfg.FallbackPercent,
+		Duration: cfg.FallbackDuration,
+	})
 	rewHandler := handlers.NewRewardHandler(pool, ssvVerifier, cfg.AdMobRewardedAdUnitIDs)
 	userHandler := handlers.NewUserHandler(pool)
 	deviceHandler := handlers.NewDeviceHandler(pool)

@@ -36,6 +36,8 @@ type Config struct {
 	WGDNS              string
 	FallbackRateWindow time.Duration
 	FallbackCooldown   time.Duration
+	FallbackPercent    int           // % chance a guest-session request is granted (100 = always)
+	FallbackDuration   time.Duration // length of a guest session
 	ResendAPIKey       string
 	EmailFrom          string // e.g. "VPN App <noreply@yourdomain.com>"
 
@@ -64,6 +66,14 @@ func Load() (*Config, error) {
 	if fallbackCooldown <= 0 {
 		return nil, fmt.Errorf("FALLBACK_COOLDOWN must be positive")
 	}
+	fallbackPercent, err := strconv.Atoi(strings.TrimSpace(getEnv("FALLBACK_PERCENT", "100")))
+	if err != nil || fallbackPercent < 0 || fallbackPercent > 100 {
+		return nil, fmt.Errorf("FALLBACK_PERCENT must be a whole number from 0 to 100")
+	}
+	fallbackMinutes, err := strconv.Atoi(strings.TrimSpace(getEnv("FALLBACK_MINUTES", "30")))
+	if err != nil || fallbackMinutes < 1 || fallbackMinutes > 24*60 {
+		return nil, fmt.Errorf("FALLBACK_MINUTES must be a whole number from 1 to 1440")
+	}
 
 	cfg := &Config{
 		Env:                strings.ToLower(strings.TrimSpace(getEnv("APP_ENV", "production"))),
@@ -84,6 +94,8 @@ func Load() (*Config, error) {
 		WGDNS:              getEnv("WG_DNS", "1.1.1.1"),
 		FallbackRateWindow: fallbackRateWindow,
 		FallbackCooldown:   fallbackCooldown,
+		FallbackPercent:    fallbackPercent,
+		FallbackDuration:   time.Duration(fallbackMinutes) * time.Minute,
 		ResendAPIKey:       os.Getenv("RESEND_API_KEY"),
 		EmailFrom:          getEnv("EMAIL_FROM", "VPN App <noreply@example.com>"),
 
