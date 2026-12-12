@@ -4,7 +4,7 @@ CREATE TABLE entitlements (
     install_id         UUID REFERENCES anonymous_installs(id) ON DELETE CASCADE,
     granted_by         VARCHAR(20) NOT NULL,
     ad_transaction_id  TEXT UNIQUE,
-    duration_hours     INT NOT NULL DEFAULT 24,
+    duration_hours     INT NOT NULL DEFAULT 6,
     expires_at         TIMESTAMPTZ NOT NULL,
     created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 

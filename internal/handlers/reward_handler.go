@@ -108,7 +108,7 @@ func ownerKind(customData string) string {
 
 // SSVCallback is AdMob → backend (GET or POST with query params).
 // Owner is in custom_data: "user:<uuid>" or "install:<uuid>".
-// Remaining time stacks: active grant + reward hours (e.g. 12h24m + 24h → 36h24m).
+// Remaining time stacks: active grant + reward hours (e.g. 13h + 6h → 19h).
 func ssvOK(w http.ResponseWriter) {
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("OK"))
@@ -207,10 +207,10 @@ func (h *RewardHandler) grantStacked(ctx context.Context, transactionID, customD
 	if err := tx.QueryRow(ctx,
 		`SELECT reward_hours FROM ad_config WHERE id = 1`,
 	).Scan(&rewardHours); err != nil {
-		rewardHours = 24
+		rewardHours = 6
 	}
 	if rewardHours <= 0 {
-		rewardHours = 24
+		rewardHours = 6
 	}
 	addDuration := time.Duration(rewardHours) * time.Hour
 	now := time.Now()

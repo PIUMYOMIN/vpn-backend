@@ -5,7 +5,7 @@ CREATE TABLE ad_config (
     rewarded_ad_unit_id         TEXT,
     banner_ad_unit_id           TEXT,
     app_open_ad_unit_id         TEXT,
-    reward_hours                INT NOT NULL DEFAULT 24,
+    reward_hours                INT NOT NULL DEFAULT 6,
     banner_refresh_seconds      INT NOT NULL DEFAULT 60,
     banner_max_per_session      INT NOT NULL DEFAULT 5,
     banner_max_per_day          INT NOT NULL DEFAULT 20,

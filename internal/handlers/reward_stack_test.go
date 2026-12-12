@@ -7,7 +7,7 @@ import (
 
 func TestStackedExpiry(t *testing.T) {
 	now := time.Date(2026, 10, 25, 12, 0, 0, 0, time.UTC)
-	add := 24 * time.Hour
+	add := 6 * time.Hour
 
 	t.Run("no current grant starts from now", func(t *testing.T) {
 		got := stackedExpiry(now, nil, add)
@@ -25,7 +25,7 @@ func TestStackedExpiry(t *testing.T) {
 	})
 
 	t.Run("active remaining stacks on current expiry", func(t *testing.T) {
-		// 12h 24m remaining → 36h 24m after another 24h ad
+		// 12h 24m remaining → 18h 24m after another 6h ad
 		current := now.Add(12*time.Hour + 24*time.Minute)
 		got := stackedExpiry(now, &current, add)
 		want := current.Add(add)
@@ -33,8 +33,8 @@ func TestStackedExpiry(t *testing.T) {
 			t.Fatalf("got %s want %s", got, want)
 		}
 		remaining := got.Sub(now)
-		if remaining != 36*time.Hour+24*time.Minute {
-			t.Fatalf("remaining %s want 36h24m", remaining)
+		if remaining != 18*time.Hour+24*time.Minute {
+			t.Fatalf("remaining %s want 18h24m", remaining)
 		}
 	})
 }

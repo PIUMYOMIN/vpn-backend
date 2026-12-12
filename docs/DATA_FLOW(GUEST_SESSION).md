@@ -1,7 +1,7 @@
 User taps CONNECT without active time
   │
   ├─ ad ready ───────────► rewarded ad shown straight away (button reads "WATCH AD & CONNECT")
-  │                         └► AdMob SSV callback → entitlement (+24h) → app connects
+  │                         └► AdMob SSV callback → entitlement (+6h) → app connects
   │
   └─ no ad (no fill / ad SDK blocked by consent / not configured / load failed)
         │                      button reads "CONNECT AS GUEST"
@@ -14,5 +14,5 @@ User taps CONNECT without active time
         └─ granted ──────────────────────► 200 active, expires in FALLBACK_MINUTES (granted_by=fallback_free)
                                              └► app connects as a guest
 
-While connected, the "watch ad to extend" button needs an ad (stacks +24h onto the current time).
+While connected, the "watch ad to extend" button needs an ad (stacks +6h onto the current time).
 Defaults: FALLBACK_PERCENT=100, FALLBACK_MINUTES=30, FALLBACK_COOLDOWN=24h.

@@ -138,7 +138,7 @@ func (h *AdminHandler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 }
 
 // POST /admin/users/{id}/grant
-// Body: { "hours": 24 }
+// Body: { "hours": 6 }
 func (h *AdminHandler) GrantEntitlement(w http.ResponseWriter, r *http.Request) {
 	userID := strings.TrimSpace(r.PathValue("id"))
 	if userID == "" {
@@ -154,7 +154,7 @@ func (h *AdminHandler) GrantEntitlement(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if req.Hours <= 0 || req.Hours > 720 {
-		req.Hours = 24
+		req.Hours = 6
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)

@@ -1,6 +1,6 @@
 # VPN Backend + Mobile App
 
-Guest-first VPN backend with 24-hour free access via rewarded ads.
+Guest-first VPN backend with 6-hour free access extensions via rewarded ads.
 
 > အမြန်ဆုံး၊ ဘေးကင်းလုံခြုံဆုံး ကိုယ်ပိုင် VPN — မြန်မာနိုင်ငံအတွက်။
 
@@ -38,7 +38,7 @@ Guest-first VPN backend with 24-hour free access via rewarded ads.
 
 A REST API backend for a mobile VPN app that:
 - Allows **guest usage** without registration
-- Grants **24-hour access** per rewarded ad view
+- Grants **6-hour access** per rewarded ad view
 - Supports **optional account registration** for cross-device features
 - Manages **WireGuard peers** programmatically
 - Verifies **AdMob SSV callbacks** for ad revenue protection
@@ -48,9 +48,9 @@ A REST API backend for a mobile VPN app that:
 | Aspect | Behavior |
 |---|---|
 | Identity | `X-Install-ID` header (guest) or `Authorization: Bearer` (user) |
-| Access Duration | 24 hours per grant (configurable) |
+| Access Duration | 6 hours per grant (configurable) |
 | Grant Source | `rewarded_ad` / `manual` / `promo` |
-| Stacking | ❌ No — new grant replaces, no extension |
+| Stacking | ✅ Yes — active expiry is extended by the reward duration |
 | Enforcement | Server-side (client is untrusted) |
 | Expiry Check | Background job every 5 min |
 | Device Limit | 2 active peers per owner |
@@ -59,8 +59,8 @@ A REST API backend for a mobile VPN app that:
 ### Supported Flows
 
 ```
-Guest:      Install app → Watch ad → Get 24h → Connect
-Registered: Register → Watch ad → Get 24h → Connect (survives reinstall)
+Guest:      Install app → Watch ad → Get 6h → Connect
+Registered: Register → Watch ad → Get 6h → Connect (survives reinstall)
 ```
 
 ---
@@ -275,7 +275,7 @@ migrate -path internal/db/migrations -database "$DATABASE_URL" version
 | `anonymous_installs` | Guest installs | High |
 | `devices` | User-owned devices | Medium |
 | `vpn_peers` | WireGuard peers | High |
-| `entitlements` | 24h grants | High |
+| `entitlements` | 6h rewarded grants and other entitlement grants | High |
 | `ad_config` | Ad settings (singleton) | 1 row |
 | `refresh_tokens` | JWT refresh tokens | Medium |
 | `email_tokens` | Verify/reset tokens | Medium |
@@ -339,7 +339,7 @@ Production:  https://api.yourdomain.com
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/api/entitlement` | Current 24h status |
+| `GET` | `/api/entitlement` | Current entitlement status |
 | `GET` | `/api/vpn/config` | WireGuard config (if entitled) |
 
 #### User-Only
@@ -599,7 +599,7 @@ User → Rewarded Ad → Completes view
   → AdMob → SSV callback to backend
     → Signature verified (ECDSA)
     → transaction_id checked (replay)
-    → INSERT entitlements (expires_at = NOW() + 24h)
+    → INSERT entitlements (expires_at = NOW() + 6h)
   → Client → GET /api/entitlement
     → 200 active
 ```
@@ -616,7 +616,7 @@ Background job (every 5 min):
 
 ### Grace Period: 10 Minutes
 
-**Why**: If a user's ad completes a few seconds after their previous 24h expires, we don't want to tear down their tunnel. Also protects against network blips.
+**Why**: If a user's ad completes a few seconds after their previous entitlement expires, we don't want to tear down their tunnel. Also protects against network blips.
 
 ### Server-Side Enforcement
 
@@ -701,7 +701,7 @@ Creating
   └─ INSERT vpn_peers (is_active = TRUE)
   ↓
 Active
-  ↓ 24h expires (+ 10min grace)
+  ↓ Entitlement expires (+ 10min grace)
 Expired
   ├─ wg set wg0 peer <pubkey> remove
   └─ UPDATE vpn_peers SET is_active = FALSE
@@ -989,7 +989,7 @@ SELECT id, is_active FROM vpn_peers WHERE public_key = 'testpub==';
 - [x] Guest mode (`install_id`)
 - [x] Registered users (email + password)
 - [x] JWT + refresh tokens
-- [x] 24h entitlement (server-enforced)
+- [x] 6h rewarded entitlement (server-enforced)
 - [x] AdMob SSV integration
 - [x] WireGuard peer management
 - [x] Expiry background job
@@ -1024,7 +1024,7 @@ SELECT id, is_active FROM vpn_peers WHERE public_key = 'testpub==';
 |---|---|
 | **SSV** | Server-Side Verification (AdMob) |
 | **PSK** | Pre-Shared Key (WireGuard) |
-| **Entitlement** | 24-hour access grant |
+| **Entitlement** | Rewarded access grant; default reward duration is 6 hours |
 | **Peer** | WireGuard client |
 | **Guest** | Non-registered user (install_id) |
 | **Owner** | Peer/entitlement owner (`user` or `install`) |

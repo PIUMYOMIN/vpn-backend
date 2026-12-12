@@ -140,7 +140,7 @@ func (p *VPNPeer) OwnerKey() string {
 func (p *VPNPeer) IsOwnerUser() bool { return p.UserID != nil }
 
 // ==================================================================
-// Entitlement (24h access grant)
+// Entitlement (reward-based access grant)
 // ==================================================================
 
 type Entitlement struct {
@@ -202,7 +202,7 @@ func DefaultAdConfig() AdConfig {
 	return AdConfig{
 		ID:                    1,
 		AdsEnabled:            true,
-		RewardHours:           24,
+		RewardHours:           6,
 		BannerRefreshSeconds:  60,
 		BannerMaxPerSession:   5,
 		BannerMaxPerDay:       20,
