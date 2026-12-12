@@ -1,7 +1,7 @@
-User taps CONNECT without active time
+User taps CONNECT while disconnected
   │
   ├─ ad ready ───────────► rewarded ad shown straight away (button reads "WATCH AD & CONNECT")
-  │                         └► AdMob SSV callback → entitlement (+6h) → app connects
+  │                         └► AdMob SSV callback → 6h is added to/starts entitlement → app connects
   │
   └─ no ad (no fill / ad SDK blocked by consent / not configured / load failed)
         │                      button reads "CONNECT AS GUEST"

@@ -60,6 +60,7 @@ A REST API backend for a mobile VPN app that:
 
 ```
 Guest:      Install app → Watch ad → Get 6h → Connect
+Guest:      Disconnect → Tap Connect → Watch ad → Existing time stacks +6h → Reconnect
 Registered: Register → Watch ad → Get 6h → Connect (survives reinstall)
 ```
 
