@@ -67,6 +67,8 @@ Registered: Register → Watch ad → Get 24h → Connect (survives reinstall)
 
 ## 🏗 Architecture
 
+For the complete working-flow diagrams, see [Working Flow](./WORKING_FLOW.md).
+
 ```
 ┌──────────────┐         ┌──────────────┐         ┌──────────────┐
 │  Android App │◄──HTTPS─►│  Go Backend  │◄────────►│  PostgreSQL  │
