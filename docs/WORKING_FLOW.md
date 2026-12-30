@@ -30,21 +30,21 @@ flowchart LR
 flowchart TD
     START[User taps CONNECT] --> CONNECTED{Tunnel already connected?}
     CONNECTED -->|Yes| STOP[Disconnect tunnel]
-    CONNECTED -->|No| ENT{Active entitlement?}
-
-    ENT -->|Yes| CONFIG[GET /api/vpn/config]
-    ENT -->|No| AD{Rewarded ad state?}
+    CONNECTED -->|No| AD{Rewarded ad state?}
 
     AD -->|Ready| PLAY[Show rewarded ad]
     AD -->|Loading| WAIT[Wait for ad]
-    AD -->|Unavailable / consent blocked| GUEST[POST /api/entitlement/fallback]
+    AD -->|Unavailable / consent blocked| EXISTING{Active entitlement?}
 
     WAIT -->|Ad becomes ready| PLAY
-    WAIT -->|Timeout / load failure| GUEST
+    WAIT -->|Timeout / load failure| EXISTING
+
+    EXISTING -->|Yes| CONFIG[GET /api/vpn/config]
+    EXISTING -->|No| GUEST[POST /api/entitlement/fallback]
 
     PLAY -->|Completed| CLAIM[Poll GET /api/entitlement]
     PLAY -->|Incomplete / failed| GUEST_OR_ERROR{Primary connect or ad-only action?}
-    GUEST_OR_ERROR -->|Primary CONNECT| GUEST
+    GUEST_OR_ERROR -->|Primary CONNECT| EXISTING
     GUEST_OR_ERROR -->|Watch ad only| NO_TUNNEL[Show ad error]
 
     GUEST -->|Grant granted| APPLY[Apply fallback entitlement]

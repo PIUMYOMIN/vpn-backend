@@ -360,10 +360,15 @@ Production:  https://api.yourdomain.com
 | `GET` | `/admin/peers` | Not implemented |
 | `PATCH` | `/admin/ad-config` | Not implemented |
 
-### Planned Server Management API (Not Implemented)
+### Server Management API (Implemented)
 
-The following endpoints are a proposed backend API for server discovery and VPN
-session control. They are planning-only and are not currently registered routes.
+Implemented: `GET /api/v1/servers`, `GET /api/v1/servers/{id}`, `GET /api/v1/servers/{id}/health`,
+`POST /api/v1/vpn/connect` and `POST /api/v1/vpn/disconnect`, with a node agent (`cmd/node-agent`) for
+regional VPS and a health job that keeps `vpn_servers.status` / `current_connections` honest.
+**Setup, behaviour and limits: [SERVER_MANAGEMENT.md](SERVER_MANAGEMENT.md).**
+Not implemented: `GET /api/v1/network/ip-location` (needs a geolocation provider).
+
+The sections below are the original design notes this was built from.
 
 #### Proposed Multi-Region Architecture
 
@@ -445,7 +450,7 @@ active peers. This row can later be disabled with:
 UPDATE vpn_servers SET is_active = FALSE WHERE server_code = 'LOCAL-01';
 ```
 
-| Method | Path | Proposed responsibility |
+| Method | Path | Responsibility |
 |---|---|---|
 | `GET` | `/api/v1/servers` | Return the client-visible VPN server list and basic metadata for server selection. |
 | `GET` | `/api/v1/servers/{id}` | Return details for one server. |
