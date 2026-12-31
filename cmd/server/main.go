@@ -16,6 +16,7 @@ import (
 	"github.com/piumyomin/vpn-backend/internal/db"
 	"github.com/piumyomin/vpn-backend/internal/handlers"
 	"github.com/piumyomin/vpn-backend/internal/jobs"
+	"github.com/piumyomin/vpn-backend/internal/nodes"
 	"github.com/piumyomin/vpn-backend/internal/services"
 )
 
@@ -115,7 +116,13 @@ func main() {
 	// ============================================================
 	// 6. Handlers
 	// ============================================================
-	authHandler := handlers.NewAuthHandler(pool, jwtSvc, emailSvc, wgSvc)
+	// Server registry: peers live on a local interface or on a remote node agent. The router
+	// picks the right one, and is what revokes peers everywhere (expiry, admin, account delete).
+	nodeStore := nodes.NewStore(pool)
+	nodeRouter := nodes.NewRouter(pool, wgSvc, cfg.NodeAllowInsecureHTTP)
+	nodeRouter.LocalIsNoop = !wgReal
+
+	authHandler := handlers.NewAuthHandler(pool, jwtSvc, emailSvc, nodeRouter)
 	entHandler := handlers.NewEntitlementHandler(pool, handlers.FallbackSettings{
 		Cooldown: cfg.FallbackCooldown,
 		Percent:  cfg.FallbackPercent,
@@ -130,8 +137,9 @@ func main() {
 		Port:            cfg.WGPort,
 		DNS:             cfg.WGDNS,
 		Subnet:          "10.0.0",
-	})
-	adminHandler := handlers.NewAdminHandler(pool, wgSvc)
+	}).WithNodes(nodeStore, nodeRouter)
+	serverHandler := handlers.NewServerHandler(nodeStore, nodeRouter, vpnHandler)
+	adminHandler := handlers.NewAdminHandler(pool, nodeRouter)
 
 	// ============================================================
 	// 7. Rate limiters (per-IP, in-memory)
@@ -167,6 +175,13 @@ func main() {
 	mux.Handle("POST /api/entitlement/fallback", fallbackLimiter.Middleware(auth.RequireIdentity(http.HandlerFunc(entHandler.TryFallback))))
 	mux.Handle("GET /api/vpn/config", auth.RequireIdentity(http.HandlerFunc(vpnHandler.GetConfig)))
 
+	// VPN server management (registry in vpn_servers)
+	mux.Handle("GET /api/v1/servers", auth.RequireIdentity(http.HandlerFunc(serverHandler.List)))
+	mux.Handle("GET /api/v1/servers/{id}", auth.RequireIdentity(http.HandlerFunc(serverHandler.Get)))
+	mux.Handle("GET /api/v1/servers/{id}/health", auth.RequireIdentity(http.HandlerFunc(serverHandler.Health)))
+	mux.Handle("POST /api/v1/vpn/connect", auth.RequireIdentity(http.HandlerFunc(serverHandler.Connect)))
+	mux.Handle("POST /api/v1/vpn/disconnect", auth.RequireIdentity(http.HandlerFunc(serverHandler.Disconnect)))
+
 	// User-only
 	mux.Handle("GET /api/me", auth.RequireUser(http.HandlerFunc(userHandler.Me)))
 	mux.Handle("GET /api/devices", auth.RequireUser(http.HandlerFunc(deviceHandler.List)))
@@ -199,8 +214,9 @@ func main() {
 	// ============================================================
 	// 9. Background job (24h expiry)
 	// ============================================================
-	expiryJob := jobs.NewExpiryJob(pool, wgSvc)
+	expiryJob := jobs.NewExpiryJob(pool, nodeRouter)
 	go expiryJob.Start(ctx)
+	go jobs.NewServerHealthJob(nodeStore, nodeRouter, cfg.NodeHealthInterval).Start(ctx)
 
 	// ============================================================
 	// 10. HTTP server

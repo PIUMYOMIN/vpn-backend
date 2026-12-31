@@ -44,6 +44,11 @@ type Config struct {
 	// AdMob rewarded ad unit IDs whose server-side-verification callbacks are accepted
 	// (comma separated; the numeric part or the full ca-app-pub-x/y form).
 	AdMobRewardedAdUnitIDs []string
+
+	// NodeHealthInterval: how often every server in the registry is health-checked.
+	NodeHealthInterval time.Duration
+	// NodeAllowInsecureHTTP lets a server's control_url use http:// (development only: the bearer token is sent in clear).
+	NodeAllowInsecureHTTP bool
 }
 
 func Load() (*Config, error) {
@@ -70,6 +75,11 @@ func Load() (*Config, error) {
 	if err != nil || fallbackPercent < 0 || fallbackPercent > 100 {
 		return nil, fmt.Errorf("FALLBACK_PERCENT must be a whole number from 0 to 100")
 	}
+	nodeHealth, err := time.ParseDuration(getEnv("NODE_HEALTH_INTERVAL", "30s"))
+	if err != nil || nodeHealth < 5*time.Second {
+		return nil, fmt.Errorf("NODE_HEALTH_INTERVAL must be a duration of at least 5s (e.g. 30s)")
+	}
+	nodeInsecure, _ := strconv.ParseBool(getEnv("NODE_ALLOW_INSECURE_HTTP", "false"))
 	fallbackMinutes, err := strconv.Atoi(strings.TrimSpace(getEnv("FALLBACK_MINUTES", "30")))
 	if err != nil || fallbackMinutes < 1 || fallbackMinutes > 24*60 {
 		return nil, fmt.Errorf("FALLBACK_MINUTES must be a whole number from 1 to 1440")
@@ -100,6 +110,9 @@ func Load() (*Config, error) {
 		EmailFrom:          getEnv("EMAIL_FROM", "VPN App <noreply@example.com>"),
 
 		AdMobRewardedAdUnitIDs: splitCSV(getEnv("ADMOB_REWARDED_AD_UNIT_ID", "")),
+
+		NodeHealthInterval:    nodeHealth,
+		NodeAllowInsecureHTTP: nodeInsecure,
 	}
 
 	if cfg.DatabaseURL == "" {

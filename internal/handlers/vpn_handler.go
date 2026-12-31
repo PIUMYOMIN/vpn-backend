@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/piumyomin/vpn-backend/internal/auth"
+	"github.com/piumyomin/vpn-backend/internal/nodes"
 )
 
 // WireGuardService wraps wg operations.
@@ -21,6 +22,7 @@ type WireGuardService interface {
 	GeneratePresharedKey() (string, error)
 	AddPeer(publicKey, presharedKey, allowedIP string) error
 	RemovePeer(publicKey string) error
+	ListPeerKeys() ([]string, error)
 }
 
 // VPNConfig holds server-side WireGuard parameters.
@@ -37,6 +39,30 @@ type VPNHandler struct {
 	wgSvc  WireGuardService
 	cfg    VPNConfig
 	maxPer int // max peers per owner (device limit)
+
+	// Server registry (optional: nil = the original single-server behaviour).
+	store  *nodes.Store
+	router *nodes.Router
+}
+
+// WithNodes enables the multi-server registry: peers are created on, and removed from, the
+// server they belong to (local wgctrl or a remote node agent).
+func (h *VPNHandler) WithNodes(store *nodes.Store, router *nodes.Router) *VPNHandler {
+	h.store, h.router = store, router
+	return h
+}
+
+var (
+	errServerFull      = errors.New("server is full")
+	errNodeUnavailable = errors.New("vpn node unavailable")
+)
+
+// peerTarget says which server a peer belongs to and how to reach its WireGuard interface.
+type peerTarget struct {
+	ServerID    *string              // nil = legacy peer (server_id IS NULL)
+	AdoptLegacy bool                 // the local server also owns legacy peers (server_id IS NULL)
+	Ctl         nodes.PeerController // where AddPeer/RemovePeer must be sent
+	MaxPeers    int                  // 0 = unlimited
 }
 
 func NewVPNHandler(db *pgxpool.Pool, wgSvc WireGuardService, cfg VPNConfig) *VPNHandler {
@@ -52,6 +78,7 @@ type peerRow struct {
 	PresharedKey     string
 	AllowedIP        string
 	ClientPrivateKey string
+	ServerID         *string
 }
 
 // GET /api/vpn/config
@@ -62,24 +89,7 @@ func (h *VPNHandler) GetConfig(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	// 1. Entitlement check
-	hasEnt := false
-	var err error
-	if ident.IsUser() {
-		err = h.db.QueryRow(ctx, `
-      SELECT EXISTS(
-        SELECT 1 FROM entitlements
-        WHERE user_id = $1 AND expires_at > NOW()
-      )
-    `, ident.UserID).Scan(&hasEnt)
-	} else {
-		err = h.db.QueryRow(ctx, `
-      SELECT EXISTS(
-        SELECT 1 FROM entitlements e
-        JOIN anonymous_installs a ON a.id = e.install_id
-        WHERE a.install_id = $1 AND e.expires_at > NOW()
-      )
-    `, ident.InstallID).Scan(&hasEnt)
-	}
+	hasEnt, err := h.hasEntitlement(ctx, ident)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "db_error")
 		return
@@ -130,28 +140,79 @@ type rowQuerier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
+// hasEntitlement: does the owner have VPN time left?
+func (h *VPNHandler) hasEntitlement(ctx context.Context, ident auth.Identity) (bool, error) {
+	var has bool
+	var err error
+	if ident.IsUser() {
+		err = h.db.QueryRow(ctx, `
+      SELECT EXISTS(
+        SELECT 1 FROM entitlements
+        WHERE user_id = $1 AND expires_at > NOW()
+      )
+    `, ident.UserID).Scan(&has)
+	} else {
+		err = h.db.QueryRow(ctx, `
+      SELECT EXISTS(
+        SELECT 1 FROM entitlements e
+        JOIN anonymous_installs a ON a.id = e.install_id
+        WHERE a.install_id = $1 AND e.expires_at > NOW()
+      )
+    `, ident.InstallID).Scan(&has)
+	}
+	return has, err
+}
+
+// legacyTarget is the server used by the original /api/vpn/config endpoint: this host's
+// WireGuard. When the registry lists this host, legacy and v1 connections share one peer.
+func (h *VPNHandler) legacyTarget(ctx context.Context) peerTarget {
+	t := peerTarget{Ctl: h.wgSvc}
+	if h.store != nil {
+		if id := h.store.LocalServerID(ctx, h.cfg.ServerPublicKey); id != nil {
+			t.ServerID, t.AdoptLegacy = id, true
+		}
+	}
+	return t
+}
+
+// removePeer revokes a peer on the node that holds it.
+func (h *VPNHandler) removePeer(serverID *string, publicKey string) error {
+	if h.router != nil {
+		return h.router.RemovePeerOn(serverID, publicKey)
+	}
+	return h.wgSvc.RemovePeer(publicKey)
+}
+
 func (h *VPNHandler) findActivePeer(ctx context.Context, q rowQuerier, ident auth.Identity) (*peerRow, error) {
+	return h.findActivePeerOn(ctx, q, ident, peerTarget{})
+}
+
+// findActivePeerOn returns the owner's active peer on the target server (or nil).
+func (h *VPNHandler) findActivePeerOn(ctx context.Context, q rowQuerier, ident auth.Identity, t peerTarget) (*peerRow, error) {
 	var (
 		peer peerRow
 		err  error
 	)
+	// $2 = server (NULL = legacy peers); $3 = a local server also owns legacy peers
 	if ident.IsUser() {
 		err = q.QueryRow(ctx, `
       SELECT id, public_key, COALESCE(preshared_key, ''), allowed_ip,
-             COALESCE(client_private_key, '')
+             COALESCE(client_private_key, ''), server_id::text
       FROM vpn_peers
       WHERE user_id = $1 AND is_active = TRUE
+        AND (server_id IS NOT DISTINCT FROM $2::uuid OR ($3 AND server_id IS NULL))
       ORDER BY created_at ASC LIMIT 1
-    `, ident.UserID).Scan(&peer.ID, &peer.PublicKey, &peer.PresharedKey, &peer.AllowedIP, &peer.ClientPrivateKey)
+    `, ident.UserID, t.ServerID, t.AdoptLegacy).Scan(&peer.ID, &peer.PublicKey, &peer.PresharedKey, &peer.AllowedIP, &peer.ClientPrivateKey, &peer.ServerID)
 	} else {
 		err = q.QueryRow(ctx, `
       SELECT p.id, p.public_key, COALESCE(p.preshared_key, ''), p.allowed_ip,
-             COALESCE(p.client_private_key, '')
+             COALESCE(p.client_private_key, ''), p.server_id::text
       FROM vpn_peers p
       JOIN anonymous_installs a ON a.id = p.install_id
       WHERE a.install_id = $1 AND p.is_active = TRUE
+        AND (p.server_id IS NOT DISTINCT FROM $2::uuid OR ($3 AND p.server_id IS NULL))
       ORDER BY p.created_at ASC LIMIT 1
-    `, ident.InstallID).Scan(&peer.ID, &peer.PublicKey, &peer.PresharedKey, &peer.AllowedIP, &peer.ClientPrivateKey)
+    `, ident.InstallID, t.ServerID, t.AdoptLegacy).Scan(&peer.ID, &peer.PublicKey, &peer.PresharedKey, &peer.AllowedIP, &peer.ClientPrivateKey, &peer.ServerID)
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -162,12 +223,25 @@ func (h *VPNHandler) findActivePeer(ctx context.Context, q rowQuerier, ident aut
 	if peer.ClientPrivateKey == "" {
 		return nil, nil
 	}
+	// Lazy backfill: a legacy peer adopted by a registry server gets its server_id.
+	if peer.ServerID == nil && t.ServerID != nil {
+		if _, err := h.db.Exec(ctx, `UPDATE vpn_peers SET server_id = $1 WHERE id = $2 AND server_id IS NULL`, *t.ServerID, peer.ID); err == nil {
+			peer.ServerID = t.ServerID
+		}
+	}
 	return &peer, nil
 }
 
-// getOrCreatePeer returns an active peer or creates one if needed.
+// getOrCreatePeer returns an active peer on this host's WireGuard, creating one if needed
+// (the original single-server behaviour behind /api/vpn/config).
 func (h *VPNHandler) getOrCreatePeer(ctx context.Context, ident auth.Identity) (*peerRow, error) {
-	if p, err := h.findActivePeer(ctx, h.db, ident); err != nil {
+	return h.getOrCreatePeerOn(ctx, ident, h.legacyTarget(ctx))
+}
+
+// getOrCreatePeerOn returns the owner's active peer on the target server, creating one if needed.
+// Creation is serialised by an advisory lock, so IP allocation and the capacity check are exact.
+func (h *VPNHandler) getOrCreatePeerOn(ctx context.Context, ident auth.Identity, t peerTarget) (*peerRow, error) {
+	if p, err := h.findActivePeerOn(ctx, h.db, ident, t); err != nil {
 		return nil, err
 	} else if p != nil {
 		return p, nil
@@ -178,7 +252,7 @@ func (h *VPNHandler) getOrCreatePeer(ctx context.Context, ident auth.Identity) (
 		return nil, err
 	}
 
-	// Generate keys
+	// Generate keys (pure crypto: the same for a local or a remote node)
 	priv, pub, err := h.wgSvc.GenerateKeyPair()
 	if err != nil {
 		return nil, err
@@ -197,10 +271,24 @@ func (h *VPNHandler) getOrCreatePeer(ctx context.Context, ident auth.Identity) (
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('vpn_peers:ip_alloc'))`); err != nil {
 		return nil, err
 	}
-	if p, err := h.findActivePeer(ctx, tx, ident); err != nil {
+	if p, err := h.findActivePeerOn(ctx, tx, ident, t); err != nil {
 		return nil, err
 	} else if p != nil {
 		return p, nil
+	}
+
+	// Capacity of the chosen server, counted under the lock.
+	if t.ServerID != nil && t.MaxPeers > 0 {
+		var n int
+		if err := tx.QueryRow(ctx, `
+      SELECT COUNT(*) FROM vpn_peers
+      WHERE is_active = TRUE AND (server_id = $1 OR ($2 AND server_id IS NULL))
+    `, *t.ServerID, t.AdoptLegacy).Scan(&n); err != nil {
+			return nil, err
+		}
+		if n >= t.MaxPeers {
+			return nil, errServerFull
+		}
 	}
 
 	nextIP, err := h.nextAvailableIP(ctx, tx)
@@ -208,9 +296,9 @@ func (h *VPNHandler) getOrCreatePeer(ctx context.Context, ident auth.Identity) (
 		return nil, err
 	}
 
-	// Add on WireGuard server
-	if err := h.wgSvc.AddPeer(pub, psk, nextIP); err != nil {
-		return nil, err
+	// Add on the WireGuard server (local interface or remote node agent)
+	if err := t.Ctl.AddPeer(pub, psk, nextIP); err != nil {
+		return nil, fmt.Errorf("%w: %v", errNodeUnavailable, err)
 	}
 
 	// Persist
@@ -219,29 +307,30 @@ func (h *VPNHandler) getOrCreatePeer(ctx context.Context, ident auth.Identity) (
 		PresharedKey:     psk,
 		AllowedIP:        nextIP,
 		ClientPrivateKey: priv,
+		ServerID:         t.ServerID,
 	}
 
 	if ident.IsUser() {
 		err = tx.QueryRow(ctx, `
       INSERT INTO vpn_peers
-        (user_id, public_key, preshared_key, allowed_ip, client_private_key)
-      VALUES ($1, $2, $3, $4, $5) RETURNING id
-    `, ident.UserID, pub, psk, nextIP, priv).Scan(&peer.ID)
+        (user_id, public_key, preshared_key, allowed_ip, client_private_key, server_id)
+      VALUES ($1, $2, $3, $4, $5, $6::uuid) RETURNING id
+    `, ident.UserID, pub, psk, nextIP, priv, t.ServerID).Scan(&peer.ID)
 	} else {
 		err = tx.QueryRow(ctx, `
       INSERT INTO vpn_peers
-        (install_id, public_key, preshared_key, allowed_ip, client_private_key)
-      SELECT a.id, $2, $3, $4, $5
+        (install_id, public_key, preshared_key, allowed_ip, client_private_key, server_id)
+      SELECT a.id, $2, $3, $4, $5, $6::uuid
       FROM anonymous_installs a WHERE a.install_id = $1
       RETURNING id
-    `, ident.InstallID, pub, psk, nextIP, priv).Scan(&peer.ID)
+    `, ident.InstallID, pub, psk, nextIP, priv, t.ServerID).Scan(&peer.ID)
 	}
 	if err == nil {
 		err = tx.Commit(ctx)
 	}
 	if err != nil {
-		// rollback WG change
-		_ = h.wgSvc.RemovePeer(pub)
+		// rollback the change on the node
+		_ = t.Ctl.RemovePeer(pub)
 		return nil, err
 	}
 	return &peer, nil
@@ -254,13 +343,13 @@ func (h *VPNHandler) enforcePeerLimit(ctx context.Context, ident auth.Identity) 
 
 	if ident.IsUser() {
 		rows, err = h.db.Query(ctx, `
-      SELECT id, public_key FROM vpn_peers
+      SELECT id, public_key, server_id::text FROM vpn_peers
       WHERE user_id = $1 AND is_active = TRUE
       ORDER BY created_at ASC
     `, ident.UserID)
 	} else {
 		rows, err = h.db.Query(ctx, `
-      SELECT p.id, p.public_key FROM vpn_peers p
+      SELECT p.id, p.public_key, p.server_id::text FROM vpn_peers p
       JOIN anonymous_installs a ON a.id = p.install_id
       WHERE a.install_id = $1 AND p.is_active = TRUE
       ORDER BY p.created_at ASC
@@ -271,11 +360,14 @@ func (h *VPNHandler) enforcePeerLimit(ctx context.Context, ident auth.Identity) 
 	}
 	defer rows.Close()
 
-	type p struct{ id, pub string }
+	type p struct {
+		id, pub  string
+		serverID *string
+	}
 	var peers []p
 	for rows.Next() {
 		var it p
-		if err := rows.Scan(&it.id, &it.pub); err != nil {
+		if err := rows.Scan(&it.id, &it.pub, &it.serverID); err != nil {
 			return err
 		}
 		peers = append(peers, it)
@@ -288,7 +380,7 @@ func (h *VPNHandler) enforcePeerLimit(ctx context.Context, ident auth.Identity) 
 	for len(peers) >= h.maxPer {
 		oldest := peers[0]
 		peers = peers[1:]
-		_ = h.wgSvc.RemovePeer(oldest.pub)
+		_ = h.removePeer(oldest.serverID, oldest.pub)
 		_, _ = h.db.Exec(ctx, `DELETE FROM vpn_peers WHERE id = $1`, oldest.id)
 	}
 	return nil

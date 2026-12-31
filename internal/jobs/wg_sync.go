@@ -14,6 +14,8 @@ type PeerSyncer interface {
 	ListPeerKeys() ([]string, error)
 }
 
+// SyncWireGuard makes THIS host's WireGuard interface match the database. Peers that belong to a
+// remote server (vpn_servers.control_url) are never added here: ServerHealthJob re-syncs those.
 func SyncWireGuard(ctx context.Context, db *pgxpool.Pool, wg PeerSyncer, prune bool) error {
 	present, err := wg.ListPeerKeys()
 	if err != nil {
@@ -28,6 +30,8 @@ func SyncWireGuard(ctx context.Context, db *pgxpool.Pool, wg PeerSyncer, prune b
 		SELECT public_key, COALESCE(preshared_key, ''), allowed_ip
 		FROM vpn_peers
 		WHERE is_active = TRUE
+		  AND (server_id IS NULL
+		       OR server_id IN (SELECT id FROM vpn_servers WHERE control_url IS NULL OR control_url = ''))
 	`)
 	if err != nil {
 		return fmt.Errorf("query active peers: %w", err)

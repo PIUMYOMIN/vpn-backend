@@ -31,6 +31,12 @@ type PeerRemover interface {
 	RemovePeer(publicKey string) error
 }
 
+// serverPeerRemover is implemented by nodes.Router: it removes a peer from the server it belongs
+// to (the database rows are already gone by the time account deletion removes them).
+type serverPeerRemover interface {
+	RemovePeerOn(serverID *string, publicKey string) error
+}
+
 type AuthHandler struct {
 	db       *pgxpool.Pool
 	jwtSvc   *auth.JWTService
@@ -311,12 +317,16 @@ func (h *AuthHandler) DeleteAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var peerKeys []string
+	type peerKey struct {
+		pub      string
+		serverID *string
+	}
+	var peerKeys []peerKey
 	if rows, qerr := h.db.Query(ctx,
-		`SELECT public_key FROM vpn_peers WHERE user_id = $1`, ident.UserID); qerr == nil {
+		`SELECT public_key, server_id::text FROM vpn_peers WHERE user_id = $1`, ident.UserID); qerr == nil {
 		for rows.Next() {
-			var k string
-			if rows.Scan(&k) == nil {
+			var k peerKey
+			if rows.Scan(&k.pub, &k.serverID) == nil {
 				peerKeys = append(peerKeys, k)
 			}
 		}
@@ -338,7 +348,13 @@ func (h *AuthHandler) DeleteAccount(w http.ResponseWriter, r *http.Request) {
 
 	if h.wg != nil {
 		for _, k := range peerKeys {
-			if err := h.wg.RemovePeer(k); err != nil {
+			var err error
+			if sr, ok := h.wg.(serverPeerRemover); ok {
+				err = sr.RemovePeerOn(k.serverID, k.pub) // the right node, even a remote one
+			} else {
+				err = h.wg.RemovePeer(k.pub)
+			}
+			if err != nil {
 				log.Printf("delete-account: RemovePeer failed: %v", err)
 			}
 		}

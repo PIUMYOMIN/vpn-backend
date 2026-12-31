@@ -1,0 +1,30 @@
+VPN server management: code for the backend (vpn-backend)
+=========================================================
+Base: your repo at commit 9bd0c51. Files are in their repo-relative paths.
+
+1. Copy everything in this zip over your backend project (merge folders).
+   NEW  : internal/nodes/*            registry store, node-agent protocol/client/server, controller router
+          internal/handlers/server_handler.go
+          internal/jobs/server_health.go
+          cmd/node-agent/main.go      the agent you run on each regional VPS
+          internal/db/migrations/000013_vpn_server_control.{up,down}.sql
+   EDIT : cmd/server/main.go, internal/config/config.go, internal/handlers/vpn_handler.go,
+          internal/handlers/auth_handler.go, internal/jobs/wg_sync.go
+   TESTS: every *_test.go in the zip (optional but recommended)
+
+2. Run the new migration (psql, in your usual way):
+     psql "$DATABASE_URL" -f internal/db/migrations/000013_vpn_server_control.up.sql
+
+3. Rebuild and restart the backend:
+     go build -o vpn-server ./cmd/server && sudo systemctl restart vpn-backend
+
+4. (optional) run the tests; they need a throwaway PostgreSQL with all migrations applied:
+     TEST_DATABASE_URL='postgres://user:pass@127.0.0.1:5432/vpntest?sslmode=disable' go test ./...
+   WARNING: the integration tests DELETE rows from vpn_peers / vpn_servers / anonymous_installs.
+   Never point TEST_DATABASE_URL at your real database.
+
+5. Add your servers with the SQL in docs/SERVER_MANAGEMENT.md.
+   Until a row exists in vpn_servers, GET /api/v1/servers returns an empty list and the app keeps using
+   "Automatic" (the existing /api/vpn/config flow).
+
+To run the agent on a regional VPS:  go build -o node-agent ./cmd/node-agent   (see docs/SERVER_MANAGEMENT.md)
